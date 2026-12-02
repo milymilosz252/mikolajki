@@ -30,7 +30,8 @@ app.secret_key = get_secret_key()
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    # SESSION_COOKIE_SECURE=True,  # odkomentuj, gdy działasz przez HTTPS
+    # Strona działa przez HTTPS (Cloudflare). Do testów po gołym http://IP ustaw False.
+    SESSION_COOKIE_SECURE=True,
 )
 
 
@@ -47,9 +48,14 @@ def init_db():
             """CREATE TABLE IF NOT EXISTS users (
                    name TEXT PRIMARY KEY COLLATE NOCASE,
                    password_hash TEXT NOT NULL,
-                   target TEXT
+                   target TEXT,
+                   revealed INTEGER NOT NULL DEFAULT 0
                )"""
         )
+        # migracja starej bazy bez kolumny "revealed"
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        if "revealed" not in columns:
+            conn.execute("ALTER TABLE users ADD COLUMN revealed INTEGER NOT NULL DEFAULT 0")
     finally:
         conn.close()
 
@@ -141,7 +147,7 @@ def sync_users():
 def reset_draw():
     conn = db()
     try:
-        conn.execute("UPDATE users SET target = NULL")
+        conn.execute("UPDATE users SET target = NULL, revealed = 0")
     finally:
         conn.close()
     print("Wyniki losowania wyczyszczone.", flush=True)
@@ -158,7 +164,7 @@ def current_user(conn):
     name = session.get("user")
     if not name:
         return None
-    return conn.execute("SELECT name, target FROM users WHERE name = ?", (name,)).fetchone()
+    return conn.execute("SELECT name, target, revealed FROM users WHERE name = ?", (name,)).fetchone()
 
 
 @app.get("/")
@@ -201,7 +207,9 @@ def me():
         conn.close()
     if not user:
         return jsonify(error="Niezalogowany."), 401
-    return jsonify(name=user["name"], target=user["target"])
+    # wynik widzi tylko ta osoba i tylko po własnym kliknięciu "Losuj"
+    target = user["target"] if user["revealed"] else None
+    return jsonify(name=user["name"], target=target)
 
 
 @app.post("/api/draw")
@@ -214,12 +222,15 @@ def draw():
             conn.execute("ROLLBACK")
             return jsonify(error="Niezalogowany."), 401
 
+        # przypisania powstają raz, przy pierwszym kliknięciu kogokolwiek (nikt nie widzi cudzych wyników)
         rows = conn.execute("SELECT name, target FROM users").fetchall()
         if any(r["target"] is None for r in rows):
             assignment = make_assignment([r["name"] for r in rows])
             for giver, receiver in assignment.items():
                 conn.execute("UPDATE users SET target = ? WHERE name = ?", (receiver, giver))
 
+        # odsłonięcie wyniku tylko dla tej osoby
+        conn.execute("UPDATE users SET revealed = 1 WHERE name = ?", (user["name"],))
         target = conn.execute("SELECT target FROM users WHERE name = ?", (user["name"],)).fetchone()["target"]
         conn.execute("COMMIT")
         return jsonify(target=target)
